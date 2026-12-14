@@ -102,8 +102,9 @@ export class PoplightAccessory {
         this.log.info(`${this.name}: ready`);
         this.startPolling();
       }
-      // Connected anyway, so the battery reading is free.
-      void this.refreshBattery();
+      // Connected anyway, so the battery reading is free. Not in this tick, though: the command
+      // that opened the connection is about to be written and should reach the light first.
+      setImmediate(() => void this.refreshBattery());
     });
     link.on('disconnected', () => {
       if (!onDemand) {

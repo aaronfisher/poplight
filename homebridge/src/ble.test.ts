@@ -3,8 +3,9 @@ import { EventEmitter } from 'node:events';
 import { test } from 'node:test';
 import type { Logging } from 'homebridge';
 import type { Peripheral } from '@stoprocent/noble';
-import { PoplightLink } from './ble';
-import { COMMAND_CHARACTERISTIC_UUID, STATUS_CHARACTERISTIC_UUID } from './protocol';
+import type { Noble } from '@stoprocent/noble';
+import { PoplightLink, tuneHciConnect } from './ble';
+import { COMMAND_CHARACTERISTIC_UUID, SERVICE_UUID, STATUS_CHARACTERISTIC_UUID } from './protocol';
 
 const log = {
   info: () => undefined,
@@ -24,6 +25,27 @@ class FakePeripheral extends EventEmitter {
   writes: Buffer[] = [];
   /** Number of upcoming connect attempts that should fail. */
   failConnects = 0;
+  discoveries = 0;
+  /** Writes made by ATT handle, as a resumed HCI connection does. */
+  handleWrites: { handle: number; data: Buffer }[] = [];
+  /** Make the light refuse the saved notification handle, as after a firmware change. */
+  rejectHandles = false;
+  /** What noble's HCI binding keeps privately after a discovery; `PoplightLink` reads it. */
+  _noble = {
+    _bindings: {
+      _gatts: {
+        [this.id]: {
+          _characteristics: {
+            [SERVICE_UUID]: {
+              [COMMAND_CHARACTERISTIC_UUID]: { valueHandle: 0x11 },
+              [STATUS_CHARACTERISTIC_UUID]: { valueHandle: 0x13 },
+            },
+          },
+          _descriptors: { [SERVICE_UUID]: { [STATUS_CHARACTERISTIC_UUID]: { '2902': { handle: 0x14 } } } },
+        },
+      },
+    },
+  };
   private writeDone?: () => void;
 
   async connectAsync(): Promise<void> {
@@ -36,7 +58,15 @@ class FakePeripheral extends EventEmitter {
     this.state = 'connected';
   }
 
+  async writeHandleAsync(handle: number, data: Buffer): Promise<void> {
+    if (this.rejectHandles) {
+      throw new Error('Attribute Not Found');
+    }
+    this.handleWrites.push({ handle, data });
+  }
+
   async discoverSomeServicesAndCharacteristicsAsync() {
+    this.discoveries += 1;
     const command = {
       uuid: COMMAND_CHARACTERISTIC_UUID,
       properties: ['write', 'writeWithoutResponse'],
@@ -54,6 +84,7 @@ class FakePeripheral extends EventEmitter {
       uuid: STATUS_CHARACTERISTIC_UUID,
       properties: ['notify'],
       subscribeAsync: async () => undefined,
+      discoverDescriptorsAsync: async () => [{ uuid: '2902', writeValueAsync: async () => undefined }],
     });
     return { services: [], characteristics: [command, status] };
   }
@@ -69,7 +100,7 @@ class FakePeripheral extends EventEmitter {
   }
 }
 
-function makeLink(options: { persistent: boolean; idleMs?: number }) {
+function makeLink(options: { persistent: boolean; idleMs?: number; hciSocket?: boolean }) {
   const peripheral = new FakePeripheral();
   const link = new PoplightLink(peripheral as unknown as Peripheral, log, 'test', {
     hciSocket: false,
@@ -196,4 +227,82 @@ test('persistent: stays connected when idle', async () => {
   assert.equal(peripheral.disconnects, 0);
   assert.equal(link.connected, true);
   await link.close();
+});
+
+test('an HCI link discovers once, then reconnects with the handles it learned', async () => {
+  const { peripheral, link } = makeLink({ persistent: false, idleMs: 20, hciSocket: true });
+  const statuses: string[] = [];
+  link.on('status', (data: Buffer) => statuses.push(data.toString('hex')));
+
+  await link.send({ type: 'power', on: true });
+  assert.equal(peripheral.discoveries, 1);
+  assert.equal(peripheral.handleWrites.length, 0, 'the first connection goes through the characteristic');
+  await wait(60);
+  assert.equal(link.connected, false);
+
+  await link.send({ type: 'power', on: false });
+  assert.equal(peripheral.discoveries, 1, 'no second discovery');
+  assert.deepEqual(
+    peripheral.handleWrites.map((w) => [w.handle, w.data.toString('hex')]),
+    [
+      [0x14, '0100'], // notifications on
+      [0x11, '010100'], // the command, to FFB1
+    ],
+  );
+
+  peripheral.emit('handleNotify', 0x13, Buffer.from('010950', 'hex'));
+  peripheral.emit('handleNotify', 0x22, Buffer.from('ffff', 'hex')); // some other characteristic
+  assert.deepEqual(statuses, ['010950']);
+  await link.close();
+});
+
+test('handles the light no longer accepts are dropped and discovery runs again', async () => {
+  const { peripheral, link } = makeLink({ persistent: false, idleMs: 20, hciSocket: true });
+  await link.send({ type: 'power', on: true });
+  await wait(60);
+
+  peripheral.rejectHandles = true;
+  await link.send({ type: 'power', on: false });
+  assert.equal(peripheral.discoveries, 2);
+  assert.equal(peripheral.writes.length, 2, 'both commands went through the characteristic');
+  assert.equal(peripheral.connects, 2, 'the fallback reused the connection it already had');
+  await link.close();
+});
+
+test('without the HCI binding every connection discovers', async () => {
+  const { peripheral, link } = makeLink({ persistent: false, idleMs: 20 });
+  await link.send({ type: 'power', on: true });
+  await wait(60);
+  await link.send({ type: 'power', on: false });
+  assert.equal(peripheral.discoveries, 2);
+  assert.equal(peripheral.handleWrites.length, 0);
+  await link.close();
+});
+
+test('tuneHciConnect connects without a controller reset, on the 1M PHY only', () => {
+  const calls: string[] = [];
+  const hci = {
+    _supportsCodedPhy: true,
+    reset() {
+      calls.push('reset');
+    },
+    createLeConn(this: { reset: () => void }) {
+      this.reset(); // what noble does when no other link is up
+    },
+    createLeConnAfterReset(this: { _supportsCodedPhy: boolean }, address: string) {
+      calls.push(`connect ${address} coded=${this._supportsCodedPhy}`);
+    },
+  };
+  const noble = { _bindings: { _hci: hci } } as unknown as Noble;
+
+  assert.equal(tuneHciConnect(noble), true);
+  assert.equal(tuneHciConnect(noble), true, 'applying it twice is harmless');
+  (hci.createLeConn as (...args: unknown[]) => void).call(hci, 'd7:be:85:c6:5f:57', 'random', {}, true, {});
+  assert.deepEqual(calls, ['connect d7:be:85:c6:5f:57 coded=false']);
+  assert.equal(hci._supportsCodedPhy, true, 'the controller capability is left as it was');
+});
+
+test('tuneHciConnect leaves an unfamiliar noble alone', () => {
+  assert.equal(tuneHciConnect({ _bindings: { _hci: null } } as unknown as Noble), false);
+  assert.equal(tuneHciConnect({} as unknown as Noble), false);
 });

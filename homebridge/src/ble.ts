@@ -28,7 +28,10 @@ const REHEARD_MIN_INTERVAL_MS = 5_000;
 /** On-demand links: how long to keep retrying a connection while a command is waiting. */
 const ON_DEMAND_DEADLINE_MS = 30_000;
 const DEFAULT_IDLE_MS = 30_000;
+/** How long a reconnection waits for the light to accept the saved notification handle. */
+const RESUME_TIMEOUT_MS = 3_000;
 const CCCD_UUID = '2902';
+const NOTIFY_ON = Buffer.from([0x01, 0x00]);
 
 /**
  * True when noble talks to the controller directly over a Linux HCI socket. In that mode the
@@ -85,6 +88,53 @@ function withTimeout<T>(promise: Promise<T>, ms: number, what: string): Promise<
   });
 }
 
+/** The parts of noble's HCI layer that `tuneHciConnect` touches. Private to noble 2.x. */
+interface NobleHci {
+  createLeConn: (address: string, addressType: string, parameters?: object, reset?: boolean, token?: unknown) => void;
+  createLeConnAfterReset: (address: string, addressType: string, parameters?: object, token?: unknown) => void;
+  _supportsCodedPhy?: boolean;
+}
+const tunedHci = new WeakSet<object>();
+
+/**
+ * Make noble's HCI binding open a connection the way an on-demand link needs it to.
+ *
+ * Out of the box, a connection made while no other link is up costs two things:
+ *
+ * - noble sends HCI_Reset first. With a link per command that is a controller reset per
+ *   command. A Realtek RTL8761B dongle sooner or later stops answering after one, which on
+ *   Linux surfaces as the kernel's "command tx timeout", a USB reset and a new hciN index.
+ * - On a controller with LE Coded PHY, noble uses the long form of LE Extended Create
+ *   Connection. noble's raw HCI socket intercepts that form and first asks the kernel to
+ *   connect through an L2CAP socket, blocking the process for two seconds before it gives up
+ *   and sends the command itself. (Without bluetoothd the kernel never completes it.)
+ *
+ * The lights are LE 1M only, so initiating on 1M alone loses nothing, uses the short command
+ * form that is not intercepted, and leaves the radio listening on the lights' PHY full time.
+ *
+ * Returns false, changing nothing, if noble's internals are not the shape this expects.
+ */
+export function tuneHciConnect(noble: Noble): boolean {
+  const hci = (noble as unknown as { _bindings?: { _hci?: NobleHci | null } })._bindings?._hci;
+  if (!hci || typeof hci.createLeConn !== 'function' || typeof hci.createLeConnAfterReset !== 'function') {
+    return false;
+  }
+  if (tunedHci.has(hci)) {
+    return true;
+  }
+  tunedHci.add(hci);
+  hci.createLeConn = function (this: NobleHci, address, addressType, parameters = {}, _reset, token) {
+    const coded = this._supportsCodedPhy;
+    this._supportsCodedPhy = false;
+    try {
+      this.createLeConnAfterReset(address, addressType, parameters, token);
+    } finally {
+      this._supportsCodedPhy = coded;
+    }
+  };
+  return true;
+}
+
 /**
  * Thin wrapper around noble: powers on, scans, and reports every Poplight advertisement.
  *
@@ -95,6 +145,7 @@ export class PoplightScanner extends EventEmitter {
   private started = false;
   private scanTimer?: NodeJS.Timeout;
   private scanFailures = 0;
+  private tuneWarned = false;
   private readonly noble: Noble;
   /** Pass to `PoplightLink` so it enables notifications in a way this binding can handle. */
   readonly hciSocket: boolean;
@@ -123,6 +174,7 @@ export class PoplightScanner extends EventEmitter {
     });
     noble.on('stateChange', (state: string) => {
       this.log.debug(`Bluetooth state: ${state}`);
+      this.tuneConnect(); // noble builds a new HCI layer when the adapter comes back
       if (state === 'poweredOn') {
         void this.scan();
       }
@@ -147,7 +199,15 @@ export class PoplightScanner extends EventEmitter {
       });
       this.log.info('Bluetooth is up');
     }
+    this.tuneConnect();
     await this.scan();
+  }
+
+  private tuneConnect(): void {
+    if (this.hciSocket && !tuneHciConnect(this.noble) && !this.tuneWarned) {
+      this.tuneWarned = true;
+      this.log.warn('This version of noble is not one the plugin knows; connections may take 2s longer.');
+    }
   }
 
   /** (Re)start scanning. */
@@ -195,6 +255,40 @@ export class PoplightScanner extends EventEmitter {
   }
 }
 
+/** Where FFB1, FFB2 and FFB2's notification switch sit in one light's attribute table. */
+interface LightHandles {
+  command: number;
+  status: number;
+  cccd: number;
+  commandWithoutResponse: boolean;
+}
+
+/**
+ * The handles noble found during a discovery. noble keeps them to itself (they are private to
+ * its HCI binding), so this returns undefined if they are not where noble 2.x puts them; the
+ * link then simply discovers on every connection.
+ */
+function learnHandles(p: Peripheral, commandWithoutResponse: boolean): LightHandles | undefined {
+  interface Gatt {
+    _characteristics?: Record<string, Record<string, { valueHandle?: number } | undefined> | undefined>;
+    _descriptors?: Record<string, Record<string, Record<string, { handle?: number } | undefined> | undefined> | undefined>;
+  }
+  try {
+    const gatt = (p as unknown as { _noble?: { _bindings?: { _gatts?: Record<string, Gatt | undefined> } } })._noble
+      ?._bindings?._gatts?.[p.id];
+    const command = gatt?._characteristics?.[SERVICE_UUID]?.[COMMAND_CHARACTERISTIC_UUID]?.valueHandle;
+    const status = gatt?._characteristics?.[SERVICE_UUID]?.[STATUS_CHARACTERISTIC_UUID]?.valueHandle;
+    const cccd = gatt?._descriptors?.[SERVICE_UUID]?.[STATUS_CHARACTERISTIC_UUID]?.[CCCD_UUID]?.handle;
+    const valid = (h: number | undefined): h is number => Number.isInteger(h) && (h as number) > 0;
+    if (valid(command) && valid(status) && valid(cccd)) {
+      return { command, status, cccd, commandWithoutResponse };
+    }
+  } catch {
+    // fall through
+  }
+  return undefined;
+}
+
 export interface LinkEvents {
   connected: () => void;
   disconnected: (reason?: string) => void;
@@ -226,10 +320,19 @@ export interface SendOptions {
 /**
  * One light's connection: discovers FFB1/FFB2 and writes commands. A persistent link reconnects
  * when dropped; an on-demand link connects for a command and lets go when idle.
+ *
+ * On the HCI binding the first connection discovers the attribute table and later ones reuse
+ * its handles: a reconnection is then the link itself plus one write to turn notifications on,
+ * instead of that plus eight discovery round trips (about half a second with this light).
  */
 export class PoplightLink extends EventEmitter {
-  private command?: Characteristic;
-  private status?: Characteristic;
+  /** Writes to FFB1 on the current connection; undefined while there is none. */
+  private writer?: (data: Buffer, withoutResponse: boolean) => Promise<void>;
+  private commandWithoutResponse = false;
+  /** From the first discovery; see `resume`. */
+  private handles?: LightHandles;
+  /** The by-handle notification listener of a resumed connection. */
+  private notifyListener?: { peripheral: Peripheral; listener: (handle: number, data: Buffer) => void };
   private connecting?: Promise<void>;
   private reconnectTimer?: NodeJS.Timeout;
   private attempts = 0;
@@ -330,27 +433,12 @@ export class PoplightLink extends EventEmitter {
           this.log.debug(`${this.label}: connecting (attempt ${this.attempts + 1})`);
           await withTimeout(p.connectAsync(), CONNECT_TIMEOUT_MS, 'connect');
         }
-        this.log.debug(`${this.label}: link up, discovering FFB0`);
-        const { characteristics } = await withTimeout(
-          p.discoverSomeServicesAndCharacteristicsAsync(
-            [SERVICE_UUID],
-            [COMMAND_CHARACTERISTIC_UUID, STATUS_CHARACTERISTIC_UUID],
-          ),
-          DISCOVER_TIMEOUT_MS,
-          'service discovery',
-        );
-        this.command = characteristics.find((c) => c.uuid === COMMAND_CHARACTERISTIC_UUID);
-        this.status = characteristics.find((c) => c.uuid === STATUS_CHARACTERISTIC_UUID);
-        if (!this.command) {
-          throw new Error('FFB1 characteristic not found');
-        }
-        if (this.status) {
-          this.status.removeAllListeners('data');
-          this.status.on('data', (data: Buffer) => this.emit('status', data));
-          this.log.debug(`${this.label}: enabling FFB2 notifications`);
-          await withTimeout(this.enableNotifications(this.status), SUBSCRIBE_TIMEOUT_MS, 'notification setup');
-        }
       });
+      // The queue only has to cover establishing the link. Setting this one up can overlap with
+      // the next light's connection, which matters when a scene switches both at once.
+      if (!(await this.resume(p))) {
+        await this.discover(p);
+      }
       p.removeAllListeners('disconnect');
       p.once('disconnect', (reason?: string) => this.handleDisconnect(reason));
       this.connected = true;
@@ -369,6 +457,72 @@ export class PoplightLink extends EventEmitter {
       this.scheduleReconnect();
       this.emit('connectFailed', error);
       throw error;
+    }
+  }
+
+  /**
+   * Set up a new connection from the handles an earlier discovery found. Returns false when
+   * there are none, or the light no longer accepts them, and discovery has to run instead.
+   */
+  private async resume(p: Peripheral): Promise<boolean> {
+    const handles = this.handles;
+    if (!handles) {
+      return false;
+    }
+    try {
+      // Also the check that the attribute table is still the one that was learned: only the
+      // notification descriptor answers this write with a Write Response.
+      await withTimeout(p.writeHandleAsync(handles.cccd, NOTIFY_ON, false), RESUME_TIMEOUT_MS, 'notification setup');
+    } catch (error) {
+      this.log.debug(`${this.label}: saved handles not accepted (${errorMessage(error)}), discovering again`);
+      this.handles = undefined;
+      return false;
+    }
+    this.unlisten();
+    const listener = (handle: number, data: Buffer) => {
+      if (handle === handles.status) {
+        this.emit('status', data);
+      }
+    };
+    p.on('handleNotify', listener);
+    this.notifyListener = { peripheral: p, listener };
+    this.commandWithoutResponse = handles.commandWithoutResponse;
+    this.writer = (data, withoutResponse) => p.writeHandleAsync(handles.command, data, withoutResponse);
+    this.log.debug(`${this.label}: link up, reusing handles`);
+    return true;
+  }
+
+  private async discover(p: Peripheral): Promise<void> {
+    this.log.debug(`${this.label}: link up, discovering FFB0`);
+    const { characteristics } = await withTimeout(
+      p.discoverSomeServicesAndCharacteristicsAsync(
+        [SERVICE_UUID],
+        [COMMAND_CHARACTERISTIC_UUID, STATUS_CHARACTERISTIC_UUID],
+      ),
+      DISCOVER_TIMEOUT_MS,
+      'service discovery',
+    );
+    const command = characteristics.find((c) => c.uuid === COMMAND_CHARACTERISTIC_UUID);
+    const status = characteristics.find((c) => c.uuid === STATUS_CHARACTERISTIC_UUID);
+    if (!command) {
+      throw new Error('FFB1 characteristic not found');
+    }
+    this.unlisten();
+    if (status) {
+      status.removeAllListeners('data');
+      status.on('data', (data: Buffer) => this.emit('status', data));
+      this.log.debug(`${this.label}: enabling FFB2 notifications`);
+      await withTimeout(this.enableNotifications(status), SUBSCRIBE_TIMEOUT_MS, 'notification setup');
+    }
+    this.commandWithoutResponse = command.properties.includes('writeWithoutResponse');
+    this.writer = (data, withoutResponse) => command.writeAsync(data, withoutResponse);
+    this.handles = this.hciSocket && status ? learnHandles(p, this.commandWithoutResponse) : undefined;
+  }
+
+  private unlisten(): void {
+    if (this.notifyListener) {
+      this.notifyListener.peripheral.removeListener('handleNotify', this.notifyListener.listener);
+      this.notifyListener = undefined;
     }
   }
 
@@ -432,7 +586,7 @@ export class PoplightLink extends EventEmitter {
       const descriptors = await characteristic.discoverDescriptorsAsync();
       const cccd = descriptors.find((d) => d.uuid === CCCD_UUID);
       if (cccd) {
-        await cccd.writeValueAsync(Buffer.from([0x01, 0x00]));
+        await cccd.writeValueAsync(NOTIFY_ON);
         return;
       }
       this.log.debug(`${this.label}: no CCCD found, falling back to subscribe`);
@@ -443,8 +597,7 @@ export class PoplightLink extends EventEmitter {
   private handleDisconnect(reason?: string): void {
     const idle = this.releasing !== undefined;
     this.connected = false;
-    this.command = undefined;
-    this.status = undefined;
+    this.writer = undefined;
     this.clearIdleTimer();
     this.log.info(`${this.label}: disconnected${idle ? ' (idle)' : reason ? ` (${reason})` : ''}`);
     this.emit('disconnected', idle ? 'idle' : reason);
@@ -473,18 +626,19 @@ export class PoplightLink extends EventEmitter {
       if (!this.connected) {
         await this.ensureConnected(options.retry ?? true);
       }
-      // One write at a time. noble completes a write through a single per-characteristic
-      // callback slot, so a second write issued before the first finishes takes the slot over
-      // and the first promise never settles. Both bytes reach the light, but the caller hangs,
-      // and with it the idle timer of an on-demand link. The timeout covers a lost response.
+      // One write at a time. noble completes a write through a single callback slot per
+      // characteristic (or per handle), so a second write issued before the first finishes
+      // takes the slot over and the first promise never settles. Both bytes reach the light,
+      // but the caller hangs, and with it the idle timer of an on-demand link. The timeout
+      // covers a lost response.
       const write = this.writeChain.then(() => {
-        if (!this.command) {
+        const writer = this.writer;
+        if (!writer) {
           throw new Error('not connected');
         }
-        const withoutResponse =
-          !wantsResponse(command) && this.command.properties.includes('writeWithoutResponse');
+        const withoutResponse = !wantsResponse(command) && this.commandWithoutResponse;
         this.log.debug(`${this.label}: write ${data.toString('hex')}${withoutResponse ? '' : ' (with response)'}`);
-        return withTimeout(this.command.writeAsync(data, withoutResponse), WRITE_TIMEOUT_MS, 'write');
+        return withTimeout(writer(data, withoutResponse), WRITE_TIMEOUT_MS, 'write');
       });
       this.writeChain = write.catch(() => undefined);
       await write;
@@ -564,8 +718,7 @@ export class PoplightLink extends EventEmitter {
     const p = this.peripheral;
     // Commands from here on must take the connect path, not write to a link that is going away.
     this.connected = false;
-    this.command = undefined;
-    this.status = undefined;
+    this.writer = undefined;
     this.log.debug(`${this.label}: idle, disconnecting`);
     this.releasing = withTimeout(p.disconnectAsync(), DISCONNECT_TIMEOUT_MS, 'disconnect')
       .catch((error) => {
