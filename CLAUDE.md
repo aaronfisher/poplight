@@ -1,7 +1,12 @@
 # Poplight – notes for Claude
 
-- Monorepo: `macos/` (Xcode app + PoplightKit), `homebridge/` (HomeKit plugin, planned),
-  `tools/`, and `PROTOCOL.md` at the root as the shared spec.
+- Monorepo: `macos/` (Xcode app + PoplightKit), `homebridge/` (Homebridge plugin
+  `homebridge-poplight`, TypeScript on `@stoprocent/noble`), `tools/`, and `PROTOCOL.md` at the
+  root as the shared spec.
+- Homebridge plugin: inside `homebridge/`, `npm test` compiles and runs the unit tests;
+  `src/protocol.ts` is the TypeScript port of PoplightKit's `Protocol`. It runs on a Raspberry
+  Pi; `scripts/pi-install.sh` installs or updates it from `main`. User-visible changes go in
+  `homebridge/CHANGELOG.md`.
 - macOS: build with `macos/scripts/build.sh`, run with `macos/scripts/run.sh` (`--lab` opens the
   Lab window), tests with `macos/scripts/test.sh`. Regenerate the Xcode project with
   `xcodegen generate` inside `macos/` after adding files; `*.xcodeproj` is git-ignored.

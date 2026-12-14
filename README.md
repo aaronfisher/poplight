@@ -4,12 +4,25 @@ Local, app-free control of [Poplight](https://thepoplight.com) rechargeable Blue
 sconces. The Bluetooth protocol was reverse-engineered from the official app and is documented
 in [PROTOCOL.md](PROTOCOL.md); everything else in this repo builds on that.
 
-| Folder | What | Status |
+| Path | What | Status |
 |---|---|---|
+| [`homebridge/`](homebridge/) | `homebridge-poplight`: the lights in Apple Home, from a Raspberry Pi or a Mac | Working, in daily use |
 | [`macos/`](macos/) | Native macOS app: Dock window + menu bar, per-light and group controls, GATT Lab | Working |
-| [`homebridge/`](homebridge/) | Homebridge plugin for Apple HomeKit | Planned |
+| [`PROTOCOL.md`](PROTOCOL.md) | Language-neutral protocol spec, with the hardware quirks found along the way | Decoded, hardware-verified |
 | [`tools/`](tools/) | `pklg2att.py`, PacketLogger capture → ATT timeline | Working |
-| [`PROTOCOL.md`](PROTOCOL.md) | Language-neutral protocol spec | Decoded, hardware-verified |
+
+Not affiliated with Poplight.
+
+```
+PROTOCOL.md          the spec both implementations follow
+homebridge/          TypeScript plugin, tests, Pi installer, CLI
+macos/               Xcode app (XcodeGen) and the PoplightKit Swift package
+tools/               capture decoding
+```
+
+The protocol codec exists twice, in Swift (`macos/Packages/PoplightKit/.../Protocol`) and in
+TypeScript (`homebridge/src/protocol.ts`). Both are kept free of Bluetooth APIs and change
+together with `PROTOCOL.md`.
 
 ## Protocol in one paragraph
 
@@ -18,6 +31,22 @@ Each light advertises as `POP_Light` and exposes service `FFB0` with `FFB1` (wri
 brightness `01 02 n` (1–99), warmth `01 06 v` (0 cool, 1 neutral, 2 warm), sleep timer
 `02 03 00 idx` (15-minute steps), battery query `01 09 00` answered on `FFB2` as `01 09 raw`.
 The light accepts one connection at a time and never pushes state changes.
+
+## Apple Home (Homebridge)
+
+[`homebridge/`](homebridge/) is a Homebridge plugin: each light becomes a HomeKit lightbulb with
+brightness, warm / neutral / cool and a battery level, plus an optional low-battery sensor that
+Home can notify on. It runs anywhere Homebridge and a Bluetooth adapter do. A Raspberry Pi with
+a Bluetooth 5 USB dongle near the lights is the tested setup, and one command sets it up:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/aaronfisher/poplight/main/homebridge/scripts/pi-install.sh | sudo bash
+```
+
+It connects to a light only when there is a command to send, because a held connection drains a
+Poplight in about two days. A command after idle typically arrives in about a second, and in
+about 50 ms while the connection is still up. Setup, options, low-battery alerts and
+troubleshooting are in [homebridge/README.md](homebridge/README.md).
 
 ## macOS app
 
@@ -52,7 +81,7 @@ scripts/{build,run,test}.sh
 ```
 
 Quit the official Poplight app (phone or Mac) before connecting; the light only takes one
-central.
+central. For the same reason, quit this app while Homebridge is running the lights.
 
 ## Capturing traffic
 
@@ -70,3 +99,7 @@ The official app is Flutter. Its Dart code ships unencrypted in `App.framework`,
 decompiled with [Blutter](https://github.com/worawit/blutter) (with local patches for iOS
 Mach-O input on Dart 3.11) and the byte lists were read straight out of the pseudo-code.
 Details and source references are in [PROTOCOL.md](PROTOCOL.md).
+
+## License
+
+[MIT](LICENSE).
