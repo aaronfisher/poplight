@@ -30,6 +30,8 @@ class FakePeripheral extends EventEmitter {
   handleWrites: { handle: number; data: Buffer }[] = [];
   /** Make the light refuse the saved notification handle, as after a firmware change. */
   rejectHandles = false;
+  /** The next this many connections come up but never answer, as a dead link does. */
+  silentLinks = 0;
   /** What noble's HCI binding keeps privately after a discovery; `PoplightLink` reads it. */
   _noble = {
     _bindings: {
@@ -59,6 +61,10 @@ class FakePeripheral extends EventEmitter {
   }
 
   async writeHandleAsync(handle: number, data: Buffer): Promise<void> {
+    if (this.silentLinks > 0) {
+      this.silentLinks -= 1;
+      return new Promise<void>(() => undefined);
+    }
     if (this.rejectHandles) {
       throw new Error('Attribute Not Found');
     }
@@ -100,7 +106,7 @@ class FakePeripheral extends EventEmitter {
   }
 }
 
-function makeLink(options: { persistent: boolean; idleMs?: number; hciSocket?: boolean }) {
+function makeLink(options: { persistent: boolean; idleMs?: number; hciSocket?: boolean; resumeTimeoutMs?: number }) {
   const peripheral = new FakePeripheral();
   const link = new PoplightLink(peripheral as unknown as Peripheral, log, 'test', {
     hciSocket: false,
@@ -305,4 +311,32 @@ test('tuneHciConnect connects without a controller reset, on the 1M PHY only', (
 test('tuneHciConnect leaves an unfamiliar noble alone', () => {
   assert.equal(tuneHciConnect({ _bindings: { _hci: null } } as unknown as Noble), false);
   assert.equal(tuneHciConnect({} as unknown as Noble), false);
+});
+
+test('a link that comes up silent is replaced instead of waited on', async () => {
+  const { peripheral, link } = makeLink({ persistent: false, idleMs: 20, hciSocket: true, resumeTimeoutMs: 30 });
+  await link.send({ type: 'power', on: true });
+  await wait(60);
+
+  peripheral.silentLinks = 1;
+  const started = Date.now();
+  await link.send({ type: 'power', on: false });
+  assert.ok(Date.now() - started < 2_000, 'the command did not sit out a discovery timeout');
+  assert.equal(peripheral.connects, 3, 'first, silent, replacement');
+  assert.equal(peripheral.discoveries, 1, 'one silent link is not a reason to forget the handles');
+  assert.equal(peripheral.handleWrites.at(-1)?.data.toString('hex'), '010100');
+  await link.close();
+});
+
+test('two silent links in a row and the handles are learned again', async () => {
+  const { peripheral, link } = makeLink({ persistent: false, idleMs: 20, hciSocket: true, resumeTimeoutMs: 30 });
+  await link.send({ type: 'power', on: true });
+  await wait(60);
+
+  peripheral.silentLinks = 2;
+  await link.send({ type: 'power', on: false });
+  assert.equal(peripheral.connects, 4);
+  assert.equal(peripheral.discoveries, 2);
+  assert.equal(peripheral.writes.length, 2, 'the command went out through the rediscovered characteristic');
+  await link.close();
 });

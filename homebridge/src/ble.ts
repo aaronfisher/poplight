@@ -15,7 +15,7 @@ import {
 export type BindingName = 'default' | 'hci' | 'dbus' | 'mac' | 'win';
 
 const CONNECT_TIMEOUT_MS = 20_000;
-const DISCOVER_TIMEOUT_MS = 20_000;
+const DISCOVER_TIMEOUT_MS = 8_000;
 const SUBSCRIBE_TIMEOUT_MS = 10_000;
 const DISCONNECT_TIMEOUT_MS = 5_000;
 const WRITE_TIMEOUT_MS = 5_000;
@@ -28,8 +28,13 @@ const REHEARD_MIN_INTERVAL_MS = 5_000;
 /** On-demand links: how long to keep retrying a connection while a command is waiting. */
 const ON_DEMAND_DEADLINE_MS = 30_000;
 const DEFAULT_IDLE_MS = 30_000;
-/** How long a reconnection waits for the light to accept the saved notification handle. */
-const RESUME_TIMEOUT_MS = 3_000;
+/**
+ * How long a reconnection waits for the light to accept the saved notification handle. The
+ * answer normally arrives within 0.2 s.
+ */
+const RESUME_TIMEOUT_MS = 2_000;
+/** Unanswered reconnections in a row after which the saved handles are no longer trusted. */
+const RESUME_MISSES_BEFORE_REDISCOVERY = 2;
 const CCCD_UUID = '2902';
 const NOTIFY_ON = Buffer.from([0x01, 0x00]);
 
@@ -72,9 +77,11 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+class TimeoutError extends Error {}
+
 function withTimeout<T>(promise: Promise<T>, ms: number, what: string): Promise<T> {
   return new Promise<T>((resolve, reject) => {
-    const timer = setTimeout(() => reject(new Error(`${what} timed out after ${ms / 1000}s`)), ms);
+    const timer = setTimeout(() => reject(new TimeoutError(`${what} timed out after ${ms / 1000}s`)), ms);
     promise.then(
       (value) => {
         clearTimeout(timer);
@@ -308,6 +315,8 @@ export interface LinkOptions {
   persistent?: boolean;
   /** On-demand only: how long the connection is kept after the last command. */
   idleMs?: number;
+  /** How long a reconnection waits for the light to answer on its saved handles. For tests. */
+  resumeTimeoutMs?: number;
 }
 
 export interface SendOptions {
@@ -331,6 +340,8 @@ export class PoplightLink extends EventEmitter {
   private commandWithoutResponse = false;
   /** From the first discovery; see `resume`. */
   private handles?: LightHandles;
+  private resumeMisses = 0;
+  private readonly resumeTimeoutMs: number;
   /** The by-handle notification listener of a resumed connection. */
   private notifyListener?: { peripheral: Peripheral; listener: (handle: number, data: Buffer) => void };
   private connecting?: Promise<void>;
@@ -363,6 +374,7 @@ export class PoplightLink extends EventEmitter {
     this.hciSocket = options.hciSocket ?? usesHciSocket('default');
     this.persistent = options.persistent ?? true;
     this.idleMs = options.idleMs ?? DEFAULT_IDLE_MS;
+    this.resumeTimeoutMs = options.resumeTimeoutMs ?? RESUME_TIMEOUT_MS;
   }
 
   /**
@@ -462,7 +474,13 @@ export class PoplightLink extends EventEmitter {
 
   /**
    * Set up a new connection from the handles an earlier discovery found. Returns false when
-   * there are none, or the light no longer accepts them, and discovery has to run instead.
+   * there are none, or the light refuses them, and discovery has to run instead.
+   *
+   * No answer at all is different, and throws. Either the link came up but carries nothing
+   * (seen a few times a day on Linux: a discovery on such a link gets no answer either, and
+   * used to hold a command for 20 s), or the handles are wrong, which noble also reports as
+   * silence. A new connection is the quick way out of the first; after two silences in a row
+   * the handles are dropped, which covers the second.
    */
   private async resume(p: Peripheral): Promise<boolean> {
     const handles = this.handles;
@@ -472,12 +490,21 @@ export class PoplightLink extends EventEmitter {
     try {
       // Also the check that the attribute table is still the one that was learned: only the
       // notification descriptor answers this write with a Write Response.
-      await withTimeout(p.writeHandleAsync(handles.cccd, NOTIFY_ON, false), RESUME_TIMEOUT_MS, 'notification setup');
+      await withTimeout(p.writeHandleAsync(handles.cccd, NOTIFY_ON, false), this.resumeTimeoutMs, 'notification setup');
     } catch (error) {
+      if (error instanceof TimeoutError) {
+        this.resumeMisses += 1;
+        if (this.resumeMisses >= RESUME_MISSES_BEFORE_REDISCOVERY) {
+          this.handles = undefined;
+          this.resumeMisses = 0;
+        }
+        throw new Error('the light did not answer on the new link');
+      }
       this.log.debug(`${this.label}: saved handles not accepted (${errorMessage(error)}), discovering again`);
       this.handles = undefined;
       return false;
     }
+    this.resumeMisses = 0;
     this.unlisten();
     const listener = (handle: number, data: Buffer) => {
       if (handle === handles.status) {
