@@ -46,7 +46,9 @@ echo "    Homebridge node: $($HB_NODE --version)"
 echo "==> fetching plugin source ($BRANCH) into $SRC_DIR"
 if [[ -d "$SRC_DIR/.git" ]]; then
   git -C "$SRC_DIR" fetch -q origin "$BRANCH"
-  git -C "$SRC_DIR" checkout -q -B "$BRANCH" "origin/$BRANCH"
+  # -f: this clone belongs to the installer, and the npm install below can touch
+  # package-lock.json in it, which would otherwise block the next update.
+  git -C "$SRC_DIR" checkout -q -f -B "$BRANCH" "origin/$BRANCH"
 else
   git clone -q --branch "$BRANCH" "$REPO_URL" "$SRC_DIR"
 fi
