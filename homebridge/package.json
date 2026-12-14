@@ -2,7 +2,7 @@
   "name": "homebridge-poplight",
   "displayName": "Poplight",
   "version": "0.1.0",
-  "description": "Homebridge plugin for Poplight Bluetooth wall sconces (thepoplight.com)",
+  "description": "Homebridge plugin for Poplight rechargeable Bluetooth wall sconces: local control over BLE, no cloud",
   "license": "MIT",
   "author": "Aaron Fisher",
   "repository": {
@@ -11,11 +11,15 @@
     "directory": "homebridge"
   },
   "bugs": "https://github.com/aaronfisher/poplight/issues",
+  "homepage": "https://github.com/aaronfisher/poplight/tree/main/homebridge#readme",
   "main": "dist/index.js",
   "files": [
-    "dist",
+    "dist/**/*.js",
+    "!dist/**/*.test.js",
     "config.schema.json",
-    "README.md"
+    "README.md",
+    "CHANGELOG.md",
+    "LICENSE"
   ],
   "engines": {
     "node": "^20 || ^22 || ^24",
@@ -23,10 +27,12 @@
   },
   "keywords": [
     "homebridge-plugin",
+    "homebridge",
+    "homekit",
     "poplight",
+    "sconce",
     "bluetooth",
     "ble",
-    "homekit",
     "light"
   ],
   "scripts": {
@@ -34,7 +40,8 @@
     "watch": "tsc -w",
     "test": "tsc && node --test dist/*.test.js",
     "lint": "tsc --noEmit",
-    "homebridge": "homebridge -D -U ./.homebridge -P ."
+    "homebridge": "homebridge -D -U ./.homebridge -P .",
+    "prepublishOnly": "npm test"
   },
   "dependencies": {
     "@stoprocent/noble": "^2.8.0"
