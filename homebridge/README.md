@@ -55,9 +55,12 @@ cd homebridge && npm install && npm run build && npm link
   `autoDiscover` to `false` to add only the listed lights.
 - `connection` (default `onDemand`): how the plugin holds on to the lights.
   - `onDemand` connects when a command is sent and disconnects after `idleDisconnectSeconds`
-    without one. The first command after idle takes one to three seconds while the light is
-    connected; HomeKit shows the new state straight away and the tile is put back if the light
-    cannot be reached. This is what keeps the lights' standby battery life.
+    without one. The first command after idle typically takes about a second: a light
+    advertises every 0.75 s and the adapter has to hear one advertisement to connect, then the
+    command follows a third of a second later. Each advertisement the adapter misses adds
+    0.75 s, so a weak signal shows up as delay; see "Placement" below. HomeKit shows the new
+    state straight away and the tile is put back if the light cannot be reached. This is what
+    keeps the lights' standby battery life.
   - `persistent` holds a connection to every light. Response is instant, but the light asks
     for a 15 ms connection interval with no latency, so its radio wakes about 67 times a
     second around the clock. In testing two lights went from 100% to 50% in a day that way.
@@ -70,12 +73,17 @@ cd homebridge && npm install && npm run build && npm link
   Linux, where `hci` (raw socket, no BlueZ) is the reliable choice; `dbus` uses BlueZ. The HCI
   adapter index can be set with the `NOBLE_HCI_DEVICE_ID` environment variable.
 - `lowBatteryThreshold` (default 25): at or below this the light's battery is flagged low. The
-  light reports in steps of 25.
+  light reports 100, 75, 50, 25 or 1, and the figure follows the cell voltage, so it drops
+  while the lamp is lit and recovers when it is off. In daily use 25 has meant under a day of
+  warning and 50 about two days.
 - `batterySensor` (default off): adds a "<light> Battery" tile, a humidity-style sensor whose
   value is the battery percentage, so you can see it without opening the light.
 - `lowBatterySensor` (default off): adds a "<light> Battery Low" contact sensor that opens at
-  the threshold. Turn on notifications for it in Home to get a push alert, or use it in
-  automations. Turning either option off removes the tiles on the next restart.
+  the threshold and stays open until the light reads 100% again, so it does not flicker with
+  the lamp. For a push alert, open the sensor's settings in Home, choose Status and
+  Notifications, and turn on Activity Notifications; Home then reports "<light> Battery Low
+  was opened". The sensor can also start automations. Turning either option off removes the
+  tiles on the next restart.
 
 **Raspberry Pi in one step**, on a fresh Raspberry Pi OS Lite with SSH:
 
@@ -105,6 +113,13 @@ Then:
 
 Pi 4/5 onboard radios are Bluetooth 5 and should be fine, though untested.
 
+**Placement:** response time on demand is mostly reception. At -76 to -86 dBm the adapter on
+the test Pi heard about four advertisements in ten, and commands took anywhere from 0.4 s to
+3.5 s; every missed advertisement is another 0.75 s. Moving the adapter closer to the lights,
+or onto a short USB extension lead away from the Pi and its Wi-Fi antenna, is the cheapest
+speed-up there is. A wired network connection may help as well, since the Pi's own 2.4 GHz
+Wi-Fi transmits right next to the dongle; that part is not measured.
+
 **If a light goes quiet:** after an abrupt link loss (the Pi rebooted or the adapter was reset
 mid-connection) a Poplight has been seen to stop advertising until its power button is pressed
 once or it is power-cycled. Symptoms are a tile that reports "No Response" and no "Found
@@ -116,6 +131,18 @@ most models (no Bluetooth kernel modules); see [docs/synology.md](docs/synology.
 
 ## Notes
 
+- On the Linux HCI binding the plugin changes two things about how noble opens a connection
+  (`tuneHciConnect` in `src/ble.ts`). noble resets the controller before a connection when no
+  other link is up, which on demand means before nearly every command; the RTL8761B in the
+  UB500 eventually stops answering one of those resets, and the kernel then resets the USB
+  device and gives it a new `hciN` index. noble also asks the kernel to make the connection
+  first and waits two seconds for it, which never succeeds without `bluetoothd`. The plugin
+  skips the reset and connects on the LE 1M PHY only, which avoids the detour. If a future
+  noble no longer has the internals this relies on, the plugin logs a warning and connects
+  the slow way.
+- After the first connection to a light the plugin keeps the three attribute handles it needs
+  and reconnects without rediscovering them. If the light ever stops accepting them, it
+  discovers again.
 - The light never reports on/off, brightness or warmth, so HomeKit shows the last value the
   plugin sent. Pressing the physical button is invisible to Home.
 - The light's sleep timer has no HomeKit equivalent and is not exposed; use a Home automation

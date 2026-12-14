@@ -101,7 +101,24 @@ three local patches for iOS Mach-O input on Dart 3.11; the key pseudo-code lives
   67 times a second whether the lamp is on or off: two lights connected around the clock went
   from 100% to 50% in 24 hours (2026-11-09/10). A central that stays up for long periods
   should connect per command and disconnect when idle. After a clean disconnect the light
-  resumes advertising at once and accepts a new connection in one to three seconds.
+  resumes advertising at once.
+- The advertising interval is about 0.75 s (gaps between received advertisements are multiples
+  of 0.755 s, measured 2026-12-13). A connection request therefore waits up to that long for
+  the next advertisement, and another interval for each one the central fails to hear.
+- The attribute table is stable, so a central can keep the FFB1 value handle and the FFB2
+  value and CCCD handles from one discovery and skip discovery on later connections: write
+  `01 00` to the CCCD, then write commands. On hardware the command reached the light 0.36 s
+  after the link came up this way, against 0.9 s with a full discovery. An ATT round trip
+  with this light takes 45 to 150 ms.
+- A slower held link is not a way around the cost of a held connection, at least not at long
+  range. With the lamp's request for 15 ms already granted, a central-initiated update to a
+  1 s interval (latency 0, timeout 6 s) was accepted and the light did not ask again, but the
+  link was lost to the supervision timeout about 20 s later at -76 dBm (2026-12-13). Shorter
+  intervals and longer timeouts are untested.
+- The battery figure follows the cell voltage. It drops while the lamp is lit and recovers
+  when it goes off: one light read 25% at rest and 1% nine minutes after being switched on at
+  full brightness, then ran about fifteen minutes more before it stopped advertising. Treat a
+  reading taken with the lamp on as a lower bound.
 - Commands can be written back to back without waiting for each other: the light acts on
   each write and echoes it on FFB2 in order (a battery query followed immediately by two
   commands returns `01 09 xx` and then both echoes).
