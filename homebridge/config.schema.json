@@ -50,7 +50,7 @@
       },
       "lowBatteryThreshold": {
         "title": "Low battery threshold (%)",
-        "description": "At or below this level the light is flagged as low battery. The light reports 25/50/75/100.",
+        "description": "At or below this level the light is flagged as low battery. The light reports 1/25/50/75/100; 25 has meant under a day of warning in daily use, 50 about two days.",
         "type": "integer",
         "default": 25,
         "minimum": 1,
@@ -64,7 +64,7 @@
       },
       "lowBatterySensor": {
         "title": "Battery Low contact sensor",
-        "description": "Add a '<light> Battery Low' contact sensor per light. It opens at the threshold, so Home can send a notification and automations can react.",
+        "description": "Add a '<light> Battery Low' contact sensor per light. It opens at the threshold and stays open until the light is charged. Turn on Activity Notifications for it in Home to get a push alert.",
         "type": "boolean",
         "default": false
       },
